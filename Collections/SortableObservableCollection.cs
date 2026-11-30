@@ -21,6 +21,7 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
 {
     private readonly Func<TItem, TParameter, object?> keySelector;
     private readonly TParameter defaultSortParametr;
+    private readonly object itemsSync = new();
     private readonly HashSet<TRule> observedRules = new(ReferenceEqualityComparer.Instance);
     private bool isApplyingSort;
     private bool isDisposed;
@@ -31,8 +32,69 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     public ObservableCollection<TRule> SortRules { get; } = [];
 
     /// <summary>
-    /// Initializes an empty collection with the specified selector and default key.
+    /// Gets whether source mutations should synchronously re-sort the collection.
     /// </summary>
+    protected virtual bool AutoSortOnMutation => true;
+
+    /// <summary>
+    /// Captures a consistent source snapshot for background processing.
+    /// </summary>
+    protected TItem[] CaptureItemsSnapshot()
+    {
+        lock (itemsSync) return this.ToArray();
+    }
+
+    /// <summary>
+    /// Sorts an exclusively owned snapshot array without allocating another item array.
+    /// </summary>
+    protected TItem[] SortSnapshotInPlace(TItem[] items, IEnumerable<ISortRule<TParameter>> rules, CancellationToken cancellationToken)
+    {
+        SortEngine.SortInPlace(items, rules, keySelector, defaultSortParametr, cancellationToken);
+
+        return items;
+    }
+    
+    /// <summary>
+    /// Sorts an independent item snapshot and returns it as a new list.
+    /// </summary>
+    /// <param name="items">The items to sort.</param>
+    /// <param name="rules">The active sort rules.</param>
+    /// <param name="cancellationToken">Cancels sorting when the request becomes obsolete.</param>
+    protected List<TItem> SortSnapshot(IEnumerable<TItem> items, IEnumerable<ISortRule<TParameter>> rules, CancellationToken cancellationToken)
+        => items.Sort(rules, keySelector, defaultSortParametr, cancellationToken);
+
+    /// <summary>
+    /// Adds a sequence of items and publishes one collection Reset notification.
+    /// </summary>
+    /// <param name="items">The items to append.</param>
+    public void AddRange(IEnumerable<TItem> items)
+    {
+        ArgumentNullException.ThrowIfNull(items);
+
+        TItem[] batch = items.ToArray();
+
+        if (batch.Length == 0) return;
+
+        lock (itemsSync)
+        {
+            foreach (TItem item in batch)
+            {
+                ArgumentNullException.ThrowIfNull(item);
+
+                if (!isDisposed) item.PropertyChanged += ItemOnPropertyChanged;
+
+                Items.Add(item);
+            }
+
+            OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+        }
+    }
+
+    /// <summary>
+    /// Initializes an empty observable collection with its key selector and default sort field.
+    /// </summary>
+    /// <param name="keySelector">Extracts the key for an item and sort parameter.</param>
+    /// <param name="defaultSortParametr">The field used when no explicit sort rule exists.</param>
     protected SortableObservableCollection(Func<TItem, TParameter, object?> keySelector, TParameter defaultSortParametr)
     {
         this.keySelector = keySelector ?? throw new ArgumentNullException(nameof(keySelector));
@@ -59,7 +121,7 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
             item.PropertyChanged += ItemOnPropertyChanged;
         }
 
-        ApplySort();
+        if (AutoSortOnMutation) ApplySort();
     }
 
     /// <summary>
@@ -86,16 +148,18 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     /// Reapplies sorting after a property used by a custom key selector changed indirectly.
     /// Item property changes and sort-rule changes are observed automatically.
     /// </summary>
-    public void RefreshSort() => ApplySort(notifyReset: true);
+    public void RefreshSort()
+    {
+        if (AutoSortOnMutation) ApplySort(notifyReset: true);
+        else OnSortRulesChanged();
+    }
 
     /// <inheritdoc />
     protected override void InsertItem(int index, TItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
 
-        if (!isDisposed) item.PropertyChanged += ItemOnPropertyChanged;
-
-        base.InsertItem(index, item);
+        lock (itemsSync) { if (!isDisposed) item.PropertyChanged += ItemOnPropertyChanged; base.InsertItem(index, item); }
     }
 
     /// <inheritdoc />
@@ -103,26 +167,31 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     {
         ArgumentNullException.ThrowIfNull(item);
 
-        this[index].PropertyChanged -= ItemOnPropertyChanged;
-        if (!isDisposed) item.PropertyChanged += ItemOnPropertyChanged;
-
-        base.SetItem(index, item);
+        lock (itemsSync) { this[index].PropertyChanged -= ItemOnPropertyChanged; if (!isDisposed) item.PropertyChanged += ItemOnPropertyChanged; base.SetItem(index, item); }
     }
 
     /// <inheritdoc />
     protected override void RemoveItem(int index)
     {
-        this[index].PropertyChanged -= ItemOnPropertyChanged;
-
-        base.RemoveItem(index);
+        lock (itemsSync) { this[index].PropertyChanged -= ItemOnPropertyChanged; base.RemoveItem(index); }
     }
 
     /// <inheritdoc />
     protected override void ClearItems()
     {
-        foreach (TItem item in this) item.PropertyChanged -= ItemOnPropertyChanged;
+        TItem[] removed;
 
-        base.ClearItems();
+        lock (itemsSync)
+        {
+            removed = this.ToArray();
+
+            base.ClearItems();
+        }
+
+        _ = Task.Run(() =>
+        {
+            foreach (TItem item in removed) item.PropertyChanged -= ItemOnPropertyChanged;
+        });
     }
 
     /// <inheritdoc />
@@ -130,7 +199,7 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     {
         base.OnCollectionChanged(e);
 
-        if (!isApplyingSort && !isDisposed) ApplySort();
+        if (!isApplyingSort && !isDisposed && AutoSortOnMutation) ApplySort();
     }
 
     private void SortRulesOnCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -144,22 +213,25 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
             if (observedRules.Add(rule)) rule.PropertyChanged += SortRuleOnPropertyChanged;
         }
 
-        ApplySort();
+        if (AutoSortOnMutation) ApplySort();
+
         OnSortRulesChanged();
     }
 
     private void SortRuleOnPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        ApplySort();
+        if (AutoSortOnMutation) ApplySort();
+
         OnSortRulesChanged();
     }
 
     private void ItemOnPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (isDisposed) return;
+        if (isDisposed || sender is not TItem item) return;
+        if (AutoSortOnMutation && IsSortPropertyChanged(e)) ApplySort(notifyReset: true);
 
-        if (IsSortPropertyChanged(e)) ApplySort(notifyReset: true);
         OnItemPropertyChanged(e);
+        OnObservedItemPropertyChanged(item, e);
     }
 
     /// <summary>
@@ -176,8 +248,7 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
             ? [defaultSortParametr]
             : SortRules.Select(rule => rule.SortParametr);
 
-        return parameters.Any(parameter =>
-            string.Equals(parameter.ToString(), e.PropertyName, StringComparison.OrdinalIgnoreCase));
+        return parameters.Any(parameter => string.Equals(parameter.ToString(), e.PropertyName, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -191,6 +262,11 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     /// </summary>
     protected virtual void OnItemPropertyChanged(PropertyChangedEventArgs e) { }
 
+    /// <summary>Called after an observed item changes, providing the changed item and notification.</summary>
+    /// <param name="item">The changed source item.</param>
+    /// <param name="e">The item property notification.</param>
+    protected virtual void OnObservedItemPropertyChanged(TItem item, PropertyChangedEventArgs e) { }
+
     /// <summary>
     /// Called once after the sort-rule collection changes and the source order is updated.
     /// </summary>
@@ -199,7 +275,6 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
     private void ApplySort(bool notifyReset = false)
     {
         if (isDisposed || isApplyingSort) return;
-
         if (Count < 2)
         {
             if (notifyReset) base.OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
@@ -207,27 +282,38 @@ public abstract class SortableObservableCollection<TItem, TParameter, TRule> : O
             return;
         }
 
-        List<TItem> sorted = this.Sort(SortRules.Cast<ISortRule<TParameter>>(), keySelector, defaultSortParametr);
+        TItem[] sorted = SortSnapshotInPlace(CaptureItemsSnapshot(), SortRules.Cast<ISortRule<TParameter>>(), CancellationToken.None);
+        bool changed = false;
+
+        for (int i = 0; i < sorted.Length; i++)
+        {
+            if (!ReferenceEquals(this[i], sorted[i]))
+            {
+                changed = true; 
+
+                break;
+            }
+        }
+
+        if (!changed && !notifyReset) return;
 
         isApplyingSort = true;
 
         try
         {
-            for (int targetIndex = 0; targetIndex < sorted.Count; targetIndex++)
+            lock (itemsSync)
             {
-                if (ReferenceEquals(this[targetIndex], sorted[targetIndex])) continue;
+                Items.Clear();
 
-                int currentIndex = IndexOfReference(sorted[targetIndex], targetIndex + 1);
+                for (int index = 0; index < sorted.Length; index++) Items.Add(sorted[index]);
 
-                if (currentIndex >= 0) Move(currentIndex, targetIndex);
+                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
             }
         }
-        finally
-        {
-            isApplyingSort = false;
+        finally 
+        { 
+            isApplyingSort = false; 
         }
-
-        if (notifyReset) base.OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
     }
 
     private int IndexOfReference(TItem item, int startIndex)

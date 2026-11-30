@@ -53,6 +53,11 @@ public class SortRule<TParameter> : ISortRule<TParameter> where TParameter : str
     public SortRule() { }
 
     /// <summary>
+    /// Creates a shallow copy of this sort rule, preserving its runtime type.
+    /// </summary>
+    public virtual SortRule<TParameter> Clone() => (SortRule<TParameter>)MemberwiseClone();
+
+    /// <summary>
     /// Initializes a rule for the supplied key, direction and algorithm.
     /// </summary>
     public SortRule(TParameter sortParametr, SortType sortType = SortType.Ascending, SortKind sortKind = SortKind.Merge)

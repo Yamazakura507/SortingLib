@@ -10,6 +10,98 @@ namespace SortLib.Services;
 /// </summary>
 public static class SortEngine
 {
+    private const int configuredAlgorithmLimit = 512;
+
+    /// <summary>
+    /// Sorts an owned array in place. Small sequences keep the configured algorithm;
+    /// large sequences use the runtime's introspective sort with a stable original-index tie break.
+    /// This avoids building an item list for every sort key.
+    /// </summary>
+    /// <param name="items">The exclusively owned array to reorder.</param>
+    /// <param name="rules">Sort rules ordered from primary to secondary.</param>
+    /// <param name="keySelector">Returns the value represented by a rule for an element.</param>
+    /// <param name="defaultParameter">The key used when no explicit rules are supplied.</param>
+    /// <param name="cancellationToken">Cancels the sort when a newer request supersedes it.</param>
+    public static void SortInPlace<T, TParameter>(
+        T[] items,
+        IEnumerable<ISortRule<TParameter>>? rules,
+        Func<T, TParameter, object?> keySelector,
+        TParameter defaultParameter,
+        CancellationToken cancellationToken = default)
+        where TParameter : struct, Enum
+    {
+        ArgumentNullException.ThrowIfNull(items);
+        ArgumentNullException.ThrowIfNull(keySelector);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        ISortRule<TParameter>[] configured = rules?.ToArray() ?? [];
+
+        if (configured.Length == 0) configured = [new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Merge)];
+        if (items.Length <= configuredAlgorithmLimit)
+        {
+            items.Sort(configured, keySelector, defaultParameter, cancellationToken).CopyTo(items);
+
+            return;
+        }
+
+        int[] order = new int[items.Length];
+
+        for (int index = 0; index < order.Length; index++) order[index] = index;
+
+        int comparisons = 0;
+
+        Array.Sort(order, (leftIndex, rightIndex) =>
+        {
+            if ((++comparisons & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+
+            T left = items[leftIndex];
+            T right = items[rightIndex];
+
+            for (int ruleIndex = 0; ruleIndex < configured.Length; ruleIndex++)
+            {
+                ISortRule<TParameter> rule = configured[ruleIndex];
+
+                int comparison = CompareKeys(
+                    keySelector(left, rule.SortParametr),
+                    keySelector(right, rule.SortParametr));
+
+                if (comparison == 0) continue;
+
+                return rule.SortType == SortType.Descending ? -Math.Sign(comparison) : Math.Sign(comparison);
+            }
+
+            return leftIndex.CompareTo(rightIndex);
+        });
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        for (int start = 0; start < order.Length; start++)
+        {
+            if (order[start] < 0) continue;
+
+            T saved = items[start];
+            int current = start;
+
+            while (true)
+            {
+                int next = order[current];
+                order[current] = ~next;
+
+                if (next == start)
+                {
+                    items[current] = saved;
+
+                    break;
+                }
+
+                items[current] = items[next];
+                current = next;
+            }
+
+            if ((start & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
     /// <summary>
     /// Sorts a sequence without modifying its source.
     /// </summary>
@@ -17,46 +109,40 @@ public static class SortEngine
     /// <typeparam name="TParameter">The enum identifying sortable properties.</typeparam>
     /// <param name="source">Elements to sort.</param>
     /// <param name="rules">Sort rules ordered from primary to secondary.</param>
-    /// <param name="keySelector">Returns the value represented by a rule for an element.</param>
+    /// <param name="keySelector">Returns the key represented by a rule.</param>
     /// <param name="defaultParameter">The key used when no explicit rules are supplied.</param>
-    /// <returns>A new list sorted according to all configured rules.</returns>
-    /// <remarks>
-    /// Each algorithm uses the existing order within equal keys, so multi-key sorting remains
-    /// deterministic even for algorithms that are not inherently stable.
-    ///
-    /// For each sort parameter, the selector must return keys of one mutually comparable runtime
-    /// type. Nullable keys are supported and sort before non-null keys. Numeric widening is not
-    /// performed: mixing, for example, <see cref="int"/> and <see cref="long"/> keys for the same
-    /// parameter is rejected with <see cref="InvalidOperationException"/>. Normalize mixed inputs
-    /// in the selector or provide a consistent comparer before sorting.
-    /// </remarks>
+    /// <param name="cancellationToken">Cancels the operation.</param>
+    /// <returns>A new sorted list.</returns>
     public static List<T> Sort<T, TParameter>(
         this IEnumerable<T> source,
         IEnumerable<ISortRule<TParameter>>? rules,
         Func<T, TParameter, object?> keySelector,
-        TParameter defaultParameter) where TParameter : struct, Enum
+        TParameter defaultParameter, CancellationToken cancellationToken = default) where TParameter : struct, Enum
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(keySelector);
 
+        cancellationToken.ThrowIfCancellationRequested();
         List<T> result = source.ToList();
 
         ISortRule<TParameter>[] configuredRules = rules?.ToArray() ?? [];
 
-        if (configuredRules.Length == 0)
-        {
-            configuredRules = [ new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Merge) ];
-        }
+        if (configuredRules.Length == 0) configuredRules = [ new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Merge) ];
 
         for (int ruleIndex = configuredRules.Length - 1; ruleIndex >= 0; ruleIndex--)
         {
             ISortRule<TParameter> rule = configuredRules[ruleIndex];
+
             List<SortEntry<T>> indexed = result
                 .Select((item, index) => new SortEntry<T>(item, keySelector(item, rule.SortParametr), index))
                 .ToList();
 
+            int comparisonCount = 0;
+
             Comparison<SortEntry<T>> comparison = (left, right) =>
             {
+                if ((++comparisonCount & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+
                 int value = CompareKeys(left.Key, right.Key);
 
                 if (rule.SortType == SortType.Descending) value = -Math.Sign(value);
@@ -84,8 +170,7 @@ public static class SortEngine
         if (ReferenceEquals(left, right)) return 0;
         if (left is null) return -1;
         if (right is null) return 1;
-        if (left is string leftText && right is string rightText)
-            return StringComparer.CurrentCultureIgnoreCase.Compare(leftText, rightText);
+        if (left is string leftText && right is string rightText) return StringComparer.CurrentCultureIgnoreCase.Compare(leftText, rightText);
 
         try
         {
