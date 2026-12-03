@@ -10,12 +10,12 @@ namespace SortLib.Services;
 /// </summary>
 public static class SortEngine
 {
-    private const int configuredAlgorithmLimit = 512;
+    private const int autoInsertionSortLimit = 16;
+    private const int autoMergeSortLimit = 512;
 
     /// <summary>
-    /// Sorts an owned array in place. Small sequences keep the configured algorithm;
-    /// large sequences use the runtime's introspective sort with a stable original-index tie break.
-    /// This avoids building an item list for every sort key.
+    /// Sorts an owned array in place. Auto uses insertion sort up to 16 items, merge sort up to 512, then runtime introsort with stable index tie-breaking.
+    /// Developer-selected algorithms remain active at every input size.
     /// </summary>
     /// <param name="items">The exclusively owned array to reorder.</param>
     /// <param name="rules">Sort rules ordered from primary to secondary.</param>
@@ -36,70 +36,9 @@ public static class SortEngine
 
         ISortRule<TParameter>[] configured = rules?.ToArray() ?? [];
 
-        if (configured.Length == 0) configured = [new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Merge)];
-        if (items.Length <= configuredAlgorithmLimit)
-        {
-            items.Sort(configured, keySelector, defaultParameter, cancellationToken).CopyTo(items);
+        if (configured.Length == 0) configured = [new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Auto)];
 
-            return;
-        }
-
-        int[] order = new int[items.Length];
-
-        for (int index = 0; index < order.Length; index++) order[index] = index;
-
-        int comparisons = 0;
-
-        Array.Sort(order, (leftIndex, rightIndex) =>
-        {
-            if ((++comparisons & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
-
-            T left = items[leftIndex];
-            T right = items[rightIndex];
-
-            for (int ruleIndex = 0; ruleIndex < configured.Length; ruleIndex++)
-            {
-                ISortRule<TParameter> rule = configured[ruleIndex];
-
-                int comparison = CompareKeys(
-                    keySelector(left, rule.SortParametr),
-                    keySelector(right, rule.SortParametr));
-
-                if (comparison == 0) continue;
-
-                return rule.SortType == SortType.Descending ? -Math.Sign(comparison) : Math.Sign(comparison);
-            }
-
-            return leftIndex.CompareTo(rightIndex);
-        });
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        for (int start = 0; start < order.Length; start++)
-        {
-            if (order[start] < 0) continue;
-
-            T saved = items[start];
-            int current = start;
-
-            while (true)
-            {
-                int next = order[current];
-                order[current] = ~next;
-
-                if (next == start)
-                {
-                    items[current] = saved;
-
-                    break;
-                }
-
-                items[current] = items[next];
-                current = next;
-            }
-
-            if ((start & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
-        }
+        SortWithConfiguredAlgorithms(items, configured, keySelector, cancellationToken);
     }
 
     /// <summary>
@@ -121,24 +60,40 @@ public static class SortEngine
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(keySelector);
-
         cancellationToken.ThrowIfCancellationRequested();
-        List<T> result = source.ToList();
 
-        ISortRule<TParameter>[] configuredRules = rules?.ToArray() ?? [];
+        T[] result = source.ToArray();
 
-        if (configuredRules.Length == 0) configuredRules = [ new SortRule<TParameter>(defaultParameter, SortType.Ascending, SortKind.Merge) ];
+        SortInPlace(result, rules, keySelector, defaultParameter, cancellationToken);
+
+        return result.ToList();
+    }
+
+    private static void SortWithConfiguredAlgorithms<T, TParameter>(
+        T[] items,
+        ISortRule<TParameter>[] configuredRules,
+        Func<T, TParameter, object?> keySelector,
+        CancellationToken cancellationToken)
+        where TParameter : struct, Enum
+    {
+        T[] result = (T[])items.Clone();
 
         for (int ruleIndex = configuredRules.Length - 1; ruleIndex >= 0; ruleIndex--)
         {
-            ISortRule<TParameter> rule = configuredRules[ruleIndex];
+            cancellationToken.ThrowIfCancellationRequested();
 
-            List<SortEntry<T>> indexed = result
-                .Select((item, index) => new SortEntry<T>(item, keySelector(item, rule.SortParametr), index))
-                .ToList();
+            ISortRule<TParameter> rule = configuredRules[ruleIndex];
+            SortEntry<T>[] indexed = new SortEntry<T>[result.Length];
+
+            for (int index = 0; index < result.Length; index++)
+            {
+                if ((index & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
+
+                T item = result[index];
+                indexed[index] = new SortEntry<T>(item, keySelector(item, rule.SortParametr), index);
+            }
 
             int comparisonCount = 0;
-
             Comparison<SortEntry<T>> comparison = (left, right) =>
             {
                 if ((++comparisonCount & 0x3FFF) == 0) cancellationToken.ThrowIfCancellationRequested();
@@ -150,12 +105,36 @@ public static class SortEngine
                 return value != 0 ? value : left.Index.CompareTo(right.Index);
             };
 
-            indexed.SortEntries(comparison, rule.SortKind);
+            if (rule.SortKind == SortKind.Auto)
+            {
+                if (indexed.Length <= autoInsertionSortLimit) indexed.InsertionSort(comparison);
+                else if (indexed.Length <= autoMergeSortLimit)
+                {
+                    List<SortEntry<T>> mergeEntries = new(indexed);
 
-            result = indexed.Select(entry => entry.Item).ToList();
+                    mergeEntries.MergeSort(comparison);
+
+                    for (int index = 0; index < result.Length; index++) result[index] = mergeEntries[index].Item;
+
+                    continue;
+                }
+                else Array.Sort(indexed, comparison);
+            }
+            else
+            {
+                List<SortEntry<T>> explicitEntries = new(indexed);
+
+                explicitEntries.SortEntries(comparison, rule.SortKind);
+
+                for (int index = 0; index < explicitEntries.Count; index++) indexed[index] = explicitEntries[index];
+            }
+
+            for (int index = 0; index < result.Length; index++) result[index] = indexed[index].Item;
         }
 
-        return result;
+        cancellationToken.ThrowIfCancellationRequested();
+        
+        result.CopyTo(items);
     }
 
     /// <summary>
@@ -202,6 +181,10 @@ public static class SortEngine
                 break;
             case SortKind.Heap:
                 items.HeapSort(compare);
+                break;
+            case SortKind.Auto:
+                if (items.Count <= autoInsertionSortLimit) items.InsertionSort(compare);
+                else items.MergeSort(compare);
                 break;
             case SortKind.Merge:
             default:
@@ -254,6 +237,23 @@ public static class SortEngine
             {
                 items[insertionIndex + 1] = items[insertionIndex];
 
+                insertionIndex--;
+            }
+
+            items[insertionIndex + 1] = value;
+        }
+    }
+
+    private static void InsertionSort<T>(this T[] items, Comparison<T> compare)
+    {
+        for (int index = 1; index < items.Length; index++)
+        {
+            T value = items[index];
+            int insertionIndex = index - 1;
+
+            while (insertionIndex >= 0 && compare(items[insertionIndex], value) > 0)
+            {
+                items[insertionIndex + 1] = items[insertionIndex];
                 insertionIndex--;
             }
 

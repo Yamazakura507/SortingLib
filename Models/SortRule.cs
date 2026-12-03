@@ -14,7 +14,7 @@ public class SortRule<TParameter> : ISortRule<TParameter> where TParameter : str
 {
     private TParameter sortParametr;
     private SortType sortType = SortType.Ascending;
-    private SortKind sortKind = SortKind.Merge;
+    private SortKind sortKind = SortKind.Auto;
 
     /// <summary>
     /// Gets or sets the enum value that identifies the object property used by this rule.
@@ -60,7 +60,7 @@ public class SortRule<TParameter> : ISortRule<TParameter> where TParameter : str
     /// <summary>
     /// Initializes a rule for the supplied key, direction and algorithm.
     /// </summary>
-    public SortRule(TParameter sortParametr, SortType sortType = SortType.Ascending, SortKind sortKind = SortKind.Merge)
+    public SortRule(TParameter sortParametr, SortType sortType = SortType.Ascending, SortKind sortKind = SortKind.Auto)
     {
         this.sortParametr = sortParametr;
         this.sortType = sortType;

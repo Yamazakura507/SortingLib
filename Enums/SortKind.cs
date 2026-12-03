@@ -33,5 +33,11 @@ public enum SortKind
     /// <summary>
     /// Heap sort; O(n log n) time and in-place.
     /// </summary>
-    Heap
+    Heap,
+
+    /// <summary>
+    /// Selects an algorithm from the input size. Small inputs use insertion sort,
+    /// medium inputs use merge sort, and large inputs use the optimized runtime sort.
+    /// </summary>
+    Auto
 }
